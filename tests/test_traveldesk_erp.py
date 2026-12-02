@@ -291,6 +291,10 @@ long_note = ("x" * 215) + " Details in My Work."
 s = fresh()
 s.erp_share({"ref": "X-7", "to": "E005", "ticket": "V-1001", "message": long_note})
 check("a 235-character desk note reaches the template whole", s.sent[-1]["template"]["params"][2] == long_note, s.sent[-1]["template"]["params"][2])
+s.erp_notice({"ref": "X-8", "traveller": "E006", "ticket": "TKT-2041", "visit": VISIT})
+check("the ERP's ticket number leads the visit line, in text and template", "TKT-2041" in s.sent[-1]["text"] and s.sent[-1]["template"]["params"][2].startswith("TKT-2041,"), s.sent[-1]["template"]["params"])
+s.erp_approval({**b2, "ref": "X-9", "ticket": "TKT-2041"})
+check("and in the approval", "TKT-2041" in s.sent[-1]["text"] and s.sent[-1]["template"]["params"][4].startswith("TKT-2041,"), s.sent[-1]["template"]["params"])
 check("no template or text invites a reply", all("reply here" not in n["text"].lower() for n in s.sent))
 
 print(f"\n{P} passed, {F} failed")

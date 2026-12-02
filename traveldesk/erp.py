@@ -299,6 +299,10 @@ class Erp(Base):
         bits = [x for x in (_clean(v.get("type"), 60), _clean(v.get("client"), 60), _clean(v.get("location"), 60)) if x]
         if not bits:
             raise Err("visit needs at least a type, client or location")
+        # the ERP's own number for the visit or ticket, so the person can find it in My Work (a message without it cannot be matched to a record)
+        code = _clean(b.get("ticket") or b.get("ticket_no") or b.get("ticket_id") or v.get("ticket") or b.get("visit_no") or b.get("visit_id") or v.get("code") or v.get("id"), 40)
+        if code:
+            bits.insert(0, code)
         a, z = R.iso(v.get("from")), R.iso(v.get("to"))
         dates = R.fmt_range(a, z or a) if a else "dates not given"
         return ", ".join(bits), dates, _clean(b.get("travel") or v.get("travel") or "As in the Travel Desk module", 220)
