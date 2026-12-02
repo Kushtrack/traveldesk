@@ -17,7 +17,11 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 SCHEMA_NAME = os.getenv("TD_SCHEMA", "travel")     # a test run uses its own schema and drops it afterwards
-IDLE_CLOSE_S = 20                                  # the shared login has a connection budget: an idle connection is let go
+# The connection is KEPT between requests (0 = never let go). Letting it go after 20 s was a trap on the shared Postgres: when the server is at its
+# connection limit (2 Dec 2026: ~125 of 125 in use, mostly people's laptops) a released connection cannot be reopened and every call fails.
+# A held connection costs one slot, which is the budget this login needs anyway.
+IDLE_CLOSE_S = int(os.getenv("TD_DB_IDLE_S", "0"))
+CONNECT_TRIES = 3                                  # a full server often has a free slot a second later
 
 _TABLES = [
     """CREATE TABLE IF NOT EXISTS td_people (
@@ -64,7 +68,8 @@ _TABLES = [
     # what the ERP asked us to send (notice / approval / share): the send log, one row per ERP reference, and the approval's answer
     """CREATE TABLE IF NOT EXISTS td_erp (
         id {PK}, kind TEXT NOT NULL, erp_ref TEXT NOT NULL, to_id TEXT, to_phone TEXT, to_name TEXT, status TEXT NOT NULL,
-        detail TEXT, payload TEXT, decided_by TEXT, decided_at TEXT, note TEXT, created_at TEXT, updated_at TEXT)""",
+        detail TEXT, payload TEXT, decided_by TEXT, decided_at TEXT, note TEXT, created_at TEXT, updated_at TEXT,
+        cb_status TEXT, cb_at TEXT, cb_tries INTEGER DEFAULT 0)""",
     "CREATE UNIQUE INDEX IF NOT EXISTS td_erp_ref ON td_erp (kind, erp_ref)",
     "CREATE INDEX IF NOT EXISTS td_visits_trav ON td_visits (traveller_id, status)",
     "CREATE INDEX IF NOT EXISTS td_tickets_visit ON td_tickets (visit_id)",
@@ -112,11 +117,17 @@ class Db:
     def _connect(self):
         if self.pg:
             import psycopg2
-            con = psycopg2.connect(self.dsn, connect_timeout=10,
-                                   options="-c statement_timeout=15000 -c idle_in_transaction_session_timeout=60000 "
-                                           f"-c search_path={SCHEMA_NAME},public")
-            con.autocommit = False
-            return con
+            for i in range(CONNECT_TRIES):
+                try:
+                    con = psycopg2.connect(self.dsn, connect_timeout=10, keepalives=1, keepalives_idle=60, keepalives_interval=15, keepalives_count=4,
+                                           options="-c statement_timeout=15000 -c idle_in_transaction_session_timeout=60000 "
+                                                   f"-c search_path={SCHEMA_NAME},public")
+                    con.autocommit = False
+                    return con
+                except psycopg2.OperationalError:
+                    if i == CONNECT_TRIES - 1:
+                        raise
+                    time.sleep(1.5 * (i + 1))
         path = self.dsn.split("://", 1)[1] or ":memory:"
         con = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         con.row_factory = sqlite3.Row
@@ -130,7 +141,7 @@ class Db:
 
     def reap(self):
         """Close the connection when nobody has used it for a while (called every few seconds by the service)."""
-        if self.pg and self._con is not None and self._depth == 0 and time.monotonic() - self._used > IDLE_CLOSE_S:
+        if IDLE_CLOSE_S > 0 and self.pg and self._con is not None and self._depth == 0 and time.monotonic() - self._used > IDLE_CLOSE_S:
             if self._lock.acquire(blocking=False):
                 try:
                     if self._depth == 0:
@@ -162,6 +173,11 @@ class Db:
                 con.commit()
             for t in _TABLES:
                 self._run(t.replace("{PK}", pk), {}, fetch=False)
+            for col in ("cb_status TEXT", "cb_at TEXT", "cb_tries INTEGER DEFAULT 0"):      # td_erp as first created on 1 Dec had no callback columns
+                try:
+                    self._run(f"ALTER TABLE td_erp ADD COLUMN {'IF NOT EXISTS ' if self.pg else ''}{col}", {}, fetch=False)
+                except Exception:
+                    pass
             if self.pg:
                 self.con().commit()
 

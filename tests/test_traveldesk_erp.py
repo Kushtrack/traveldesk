@@ -61,7 +61,7 @@ check("notice is sent", r["ok"] and r["status"] == "sent" and r["delivered"], r)
 n = s.sent[0]
 check("to the traveller, by employee code", n["to"].endswith("9000000006") and n["kind"] == "raised_for_you", n)
 check("no buttons: nothing to accept or reject", not n["buttons"] and not n["template"]["buttons"], n)
-check("window closed: the approved template", n["via"] == "template" and n["template"]["name"] == "td_raised_for_you", n)
+check("window closed: the approved template", n["via"] == "template" and n["template"]["name"] == "td_notice_fyi" and len(n["template"]["params"]) == 4, n)
 check("text says to withdraw in the module, not on WhatsApp", "Travel Desk module" in n["text"] and "reply here" not in n["text"].lower(), n["text"])
 check("names who raised it", "Amit Sharma" in n["text"] and "Maxus Builder" in n["text"] and "2 Dec to 4 Dec" in n["text"], n["text"])
 r2 = s.erp_notice({"ref": "N-1", "traveller": "E006", "event": "raised", "visit": VISIT})
@@ -123,8 +123,16 @@ orig = urllib.request.urlopen
 
 
 class _R:
+    status = 200
+
     def read(self):
         return b"{}"
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
 
 
 def fake_open(req, timeout=0):
@@ -149,10 +157,10 @@ s = fresh()
 r = s.erp_share({"ref": "S-1", "to": "E005", "by": "E007", "ticket": "V-1001", "message": "Options: 6E-201 at 08:10, Rs 5,400"})
 check("a share is sent", r["status"] == "sent", r)
 n = s.sent[0]
-check("as the approved update template", n["template"]["name"] == "td_update" and n["template"]["params"][1] == "V-1001" and "6E-201" in n["template"]["params"][2], n["template"])
+check("as the approved update template", n["template"]["name"] == "td_desk_share" and n["template"]["params"][1] == "V-1001" and "6E-201" in n["template"]["params"][2], n["template"])
 r = s.erp_share({"ref": "S-2", "to": "E005", "ticket": "V-1001", "message": "Your ticket", "file_url": "https://erp.example/f/t.pdf", "file_name": "Ticket.pdf"})
 n = s.sent[-1]
-check("a file goes as a document", r["status"] == "sent" and n["doc_url"] == "https://erp.example/f/t.pdf" and n["template"]["name"] == "td_ticket", n)
+check("a file goes as a document", r["status"] == "sent" and n["doc_url"] == "https://erp.example/f/t.pdf" and n["template"]["name"] == "td_desk_file", n)
 check("only https files", "https" in (err(s.erp_share, {"ref": "S-3", "to": "E005", "file_url": "http://x/y.pdf"}) or ""))
 check("a share needs something to say", "message or file_url" in (err(s.erp_share, {"ref": "S-4", "to": "E005"}) or ""))
 check("every send is logged", s.db.one("SELECT COUNT(*) AS c FROM td_erp")["c"] == 2)
@@ -216,6 +224,74 @@ check("GET unknown kind", c.get("/erp/v1/bogus/x", headers=H).status_code == 404
 os.environ.pop("TD_ERP_KEY")
 check("no key configured: closed", c.post("/erp/v1/shares", json={}, headers=H).status_code == 503)
 os.environ["TD_ERP_KEY"] = "erpkey"
+
+# ───────── 7. what the ERP actually sends: code + name + mobile, the approver resolved, taps from a number Prime does not hold ─────────
+s = fresh()
+r = s.erp_notice({"ref": "X-1", "traveller": {"employee_code": "E006", "name": "Rohit Verma", "mobile": "+91 98765 43210"}, "raised_by": {"code": "E005", "name": "Amit Sharma"}, "visit": VISIT})
+check("the ERP's own mobile wins over Prime's", r["status"] == "sent" and s.sent[-1]["to"] == "919876543210", s.sent[-1]["to"])
+r = s.erp_notice({"ref": "X-2", "traveller": {"code": "ZZ 9001", "name": "New Joiner", "mobile": "9811122233"}, "raised_by": "Someone Unknown", "visit": VISIT})
+check("a person Prime does not hold is accepted with code, name and mobile", r["status"] == "sent" and s.sent[-1]["to"] == "919811122233" and "Someone Unknown" in s.sent[-1]["text"], r)
+check("code without name and mobile is refused", "not known" in (err(s.erp_notice, {"ref": "X-3", "traveller": {"code": "ZZ 9002"}, "visit": VISIT}) or ""))
+check("a short mobile is refused", "10-digit" in (err(s.erp_notice, {"ref": "X-4", "traveller": {"code": "E006", "mobile": "12345"}, "visit": VISIT}) or ""))
+check("flat keys work too", s.erp_notice({"ref": "X-5", "traveller": "E006", "traveller_mobile": "9000000099", "visit": VISIT})["status"] == "sent" and s.sent[-1]["to"] == "919000000099")
+b2 = {"ref": "X-6", "traveller": "E005", "raised_by": "E005", "visit": VISIT, "flight": "Flight Delhi to Jaipur, 1 Dec", "flight_date": "2026-12-01", "urgency_reason": "Client escalation",
+      "approver": {"employee_code": "ZZ 9100", "name": "Outside Approver", "mobile": "9822233344"}}
+r = s.erp_approval(b2)
+check("the approver as the ERP resolved it (object), not Prime's chain", r["status"] == "pending" and s.sent[-1]["to"] == "919822233344" and s.sent[-1]["name"] == "Outside Approver", s.sent[-1])
+rid = s.db.one("SELECT id FROM td_erp WHERE erp_ref='X-6'")["id"]
+check("a stranger's tap is refused", s.button("9000000005", f"ea:{rid}:y")["reply"] == "That approval isn't yours to decide")
+res = s.button("919822233344", f"ea:{rid}:y")
+check("the approver taps from a number Prime has never seen: recorded", res["reply"].startswith("Approved") and s.erp_lookup("approval", "X-6")["status"] == "approved", res)
+check("the ERP gets the approver's own code back", s.erp_lookup("approval", "X-6")["decided_by"] == "ZZ 9100", s.erp_lookup("approval", "X-6"))
+
+# the write-back: both header styles, marked ok only on 2xx, re-tried until the ERP answers
+seen = []
+state = {"fail": True}
+
+
+class _Resp(_R):
+    def __init__(self, code):
+        self.status = code
+
+
+def open2(req, timeout=0):
+    seen.append({k.lower(): v for k, v in req.headers.items()} | {"_url": req.full_url, "_body": req.data})
+    if state["fail"]:
+        import urllib.error
+        raise urllib.error.HTTPError(req.full_url, 500, "boom", {}, None)
+    return _Resp(200)
+
+
+urllib.request.urlopen = open2
+os.environ["TD_ERP_CALLBACK_URL"] = "https://axora.example/api/v1/travel-desk/whatsapp/decisions"
+os.environ["TD_ERP_CALLBACK_KEY"] = "wk"
+s = fresh()
+s.erp_approval({**b2, "ref": "W-1"})
+rid = s.db.one("SELECT id FROM td_erp WHERE erp_ref='W-1'")["id"]
+s.button("919822233344", f"ea:{rid}:n")
+row = s.db.one("SELECT * FROM td_erp WHERE erp_ref='W-1'")
+check("an ERP error (500) is not 'told'", row["cb_status"] == "failed" and row["cb_tries"] == 1, row)
+h = seen[0]
+check("key goes as Bearer and X-API-Key", h["authorization"] == "Bearer wk" and h["x-api-key"] == "wk" and b'"rejected"' in h["_body"] and b'"ZZ 9100"' in h["_body"], h)
+n0 = len(seen)
+check("no retry before the gap has passed", s.erp_retry_callbacks() == 0 and len(seen) == n0)
+s.db.x("UPDATE td_erp SET cb_at='2020-01-01T00:00:00+00:00' WHERE erp_ref='W-1'")
+state["fail"] = False
+check("then it is re-sent and recorded as told", s.erp_retry_callbacks() == 1 and s.db.one("SELECT cb_status FROM td_erp WHERE erp_ref='W-1'")["cb_status"] == "ok")
+check("a told decision is never re-sent", s.erp_retry_callbacks() == 0)
+os.environ["TD_ERP_CALLBACK_HEADER"] = "X-Webhook-Key"
+s.erp_callback(s.db.one("SELECT * FROM td_erp WHERE erp_ref='W-1'"))
+check("a named header carries only the raw key", seen[-1].get("x-webhook-key") == "wk" and "authorization" not in seen[-1], seen[-1])
+os.environ.pop("TD_ERP_CALLBACK_HEADER")
+os.environ.pop("TD_ERP_CALLBACK_URL")
+urllib.request.urlopen = orig
+
+# the notes the ERP sends (about 220 characters + "Details in My Work.") are not cut
+long_note = ("x" * 215) + " Details in My Work."
+s = fresh()
+s.erp_share({"ref": "X-7", "to": "E005", "ticket": "V-1001", "message": long_note})
+check("a 235-character desk note reaches the template whole", s.sent[-1]["template"]["params"][2] == long_note, s.sent[-1]["template"]["params"][2])
+check("no template or text invites a reply", all("reply here" not in n["text"].lower() for n in s.sent))
 
 print(f"\n{P} passed, {F} failed")
 sys.exit(1 if F else 0)

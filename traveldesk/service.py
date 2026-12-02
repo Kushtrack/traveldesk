@@ -165,6 +165,8 @@ class Service(Desk, Lifecycle, Approvals, Drafts, Erp, Base):
 
     # ── buttons ──
     def button(self, phone: str, payload: str) -> dict:
+        if str(payload or "").startswith("ea:"):               # the ERP's urgent approval: matched by the number we sent it to, Prime's list not needed
+            return {**self.erp_tap_phone(phone, str(payload)), "notify": []}
         ctx = self.ctx_for(phone)
         if not ctx:
             return {"reply": "This number isn't registered as an employee, so I can't act on that.", "notify": []}

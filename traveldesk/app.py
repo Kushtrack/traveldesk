@@ -3,7 +3,8 @@
 Run on aterp:  uvicorn traveldesk.app:app --host 127.0.0.1 --port 17900 --workers 1
 Settings (names only): TD_TOKEN, TD_DB_URL (postgres DSN for the `insights` database, schema `travel`; sqlite://file for tests),
 PRIME_DIRECTORY_TOKEN (Prime's people list), TD_MIN_APPROVER_GRADE (default S-3), TD_ERP_KEY (the ERP's key for /erp/v1),
-TD_SENDER_URL (the WhatsApp process's /td/deliver; TD_OLD_SENDER_URL = the way back), TD_ERP_CALLBACK_URL + TD_ERP_CALLBACK_KEY (optional: the ERP hears an approval decision)."""
+TD_SENDER_URL (the WhatsApp process's /td/deliver; TD_OLD_SENDER_URL = the way back), TD_ERP_CALLBACK_URL + TD_ERP_CALLBACK_KEY (the ERP hears an approval
+decision; re-tried every minute for 24 h until it answers 2xx), TD_ERP_FILE_HOSTS (hosts a shared file may come from), TD_DB_IDLE_S (default 0: keep the DB connection)."""
 from __future__ import annotations
 
 import hmac
@@ -38,9 +39,21 @@ def svc() -> Service:
     return _SVC
 
 
+def _warm():
+    """Open the service (and so the one database connection) at start and keep trying: on the shared Postgres a full server can refuse the
+    first attempt, and a service that is only built on the first request fails that request instead (2 Dec 2026)."""
+    while True:
+        try:
+            svc()
+            return
+        except Exception:
+            time.sleep(10)
+
+
 def _reaper(s: Service):
-    """Lets go of the database connection when the bot is quiet (the shared login has a small connection budget)."""
-    last_prune = 0.0
+    """Housekeeping: lets go of an idle connection only if TD_DB_IDLE_S says so (default: keep it), prunes old rows, and re-tries any
+    approval decision the ERP has not yet acknowledged."""
+    last_prune = last_cb = 0.0
     while True:
         time.sleep(10)
         try:
@@ -48,6 +61,9 @@ def _reaper(s: Service):
             if time.time() - last_prune > 6 * 3600:          # old chat rows, seen ids and send logs go on their own (was only run by the optional digest)
                 last_prune = time.time()
                 s.prune()
+            if time.time() - last_cb > 60:
+                last_cb = time.time()
+                s.erp_retry_callbacks()
         except Exception:
             pass
 
@@ -166,6 +182,20 @@ def create_app(service_factory=svc) -> FastAPI:
     @app.get("/health", include_in_schema=False)
     def health():
         return {"status": "ok"}
+
+    @app.get("/health/db", include_in_schema=False)
+    def health_db():
+        """Loopback only (nginx exposes /erp/ and nothing else): can the service reach its database right now?"""
+        try:
+            service_factory().db.one("SELECT 1 AS ok")
+            return {"status": "ok", "db": "ok"}
+        except Exception as e:
+            return JSONResponse({"status": "degraded", "db": f"{type(e).__name__}"}, status_code=503)
+
+    if service_factory is svc:
+        @app.on_event("startup")
+        def _startup():
+            threading.Thread(target=_warm, daemon=True, name="td-warm").start()
 
     return app
 
