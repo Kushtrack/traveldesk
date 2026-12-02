@@ -99,7 +99,7 @@ check("buttons are the ERP's own (ea:), not the chat's (ap:)", n["template"]["bu
 check("a second send of the same ref is not sent again", s.erp_approval(b).get("duplicate") and len(s.sent) == 1)
 check("reason is mandatory", "urgency_reason is required" in (err(s.erp_approval, {**b, "ref": "A-2", "urgency_reason": " "}) or ""))
 check("a flight not within 2 days is not urgent", "not within 2 days" in (err(s.erp_approval, {**b, "ref": "A-3", "flight_date": "2026-12-10"}) or ""))
-check("flight date is required", "flight_date is required" in (err(s.erp_approval, {**{k: v for k, v in b.items() if k != "flight_date"}, "ref": "A-4"}) or ""))
+check("flight date is optional: the ERP decides what is urgent", err(s.erp_approval, {**{k: v for k, v in b.items() if k != "flight_date"}, "ref": "A-4"}) is None)
 r = s.erp_approval({**b, "ref": "A-5", "approver": "E010"})
 check("the ERP may name the approver (CoS can approve any time)", s.sent[-1]["to"].endswith("9000000010"), s.sent[-1]["to"])
 # the tap
@@ -109,8 +109,8 @@ check("approve tap is recorded", res["reply"].startswith("Approved") and s.erp_l
 check("the ERP can read who and when", s.erp_lookup("approval", "A-1")["decided_by"] == "E003" and s.erp_lookup("approval", "A-1")["decided_at"])
 check("nobody else is messaged by a tap: the ERP is the record", res["notify"] == [])
 check("a second tap is refused", s.button(ANIL, "ea:1:n")["reply"] == "That was already approved")
-check("someone else cannot decide it", s.button(AMIT, "ea:2:y")["reply"] == "That approval isn't yours to decide")
-check("a CoS can decide it", s.button(ph10 := "919000000010", "ea:2:n")["reply"].startswith("Rejected") and s.erp_lookup("approval", "A-5")["status"] == "rejected")
+check("someone else cannot decide it", s.button(AMIT, "ea:3:y")["reply"] == "That approval isn't yours to decide")
+check("a CoS can decide it", s.button(ph10 := "919000000010", "ea:3:n")["reply"].startswith("Rejected") and s.erp_lookup("approval", "A-5")["status"] == "rejected")
 check("a bad button id is refused kindly", s.button(ANIL, "ea:99:y")["reply"] == "That button isn't valid any more.")
 check("an ERP approval never touches the chat's approvals", s.db.one("SELECT COUNT(*) AS c FROM td_approvals")["c"] == 0)
 
@@ -144,7 +144,7 @@ urllib.request.urlopen = fake_open
 s = fresh()
 s.erp_approval({**b, "ref": "A-9"})
 s.button(ANIL, "ea:1:y")
-check("callback carries the decision, with the key", calls and calls[0][0] == "https://erp.example/hook" and calls[0][1] == "Bearer k" and b'"approved"' in calls[0][2], calls)
+check("callback carries the decision, with the key", calls and calls[0][0] == "https://erp.example/hook" and calls[0][1] == "Bearer k" and b'"APPROVED"' in calls[0][2] and b'"approverEmpCode": "E003"' in calls[0][2] and b"+05:30" in calls[0][2], calls)
 urllib.request.urlopen = lambda *a, **k: (_ for _ in ()).throw(OSError("down"))
 s = fresh()
 s.erp_approval({**b, "ref": "A-10"})
@@ -157,7 +157,7 @@ s = fresh()
 r = s.erp_share({"ref": "S-1", "to": "E005", "by": "E007", "ticket": "V-1001", "message": "Options: 6E-201 at 08:10, Rs 5,400"})
 check("a share is sent", r["status"] == "sent", r)
 n = s.sent[0]
-check("as the approved update template", n["template"]["name"] == "td_desk_share" and n["template"]["params"][1] == "V-1001" and "6E-201" in n["template"]["params"][2], n["template"])
+check("as the approved update template", n["template"]["name"] == "td_desk_share" and "V-1001" in n["template"]["params"][1] and "6E-201" in n["template"]["params"][2], n["template"])
 r = s.erp_share({"ref": "S-2", "to": "E005", "ticket": "V-1001", "message": "Your ticket", "file_url": "https://erp.example/f/t.pdf", "file_name": "Ticket.pdf"})
 n = s.sent[-1]
 check("a file goes as a document", r["status"] == "sent" and n["doc_url"] == "https://erp.example/f/t.pdf" and n["template"]["name"] == "td_desk_file", n)
@@ -272,7 +272,7 @@ s.button("919822233344", f"ea:{rid}:n")
 row = s.db.one("SELECT * FROM td_erp WHERE erp_ref='W-1'")
 check("an ERP error (500) is not 'told'", row["cb_status"] == "failed" and row["cb_tries"] == 1, row)
 h = seen[0]
-check("key goes as Bearer and X-API-Key", h["authorization"] == "Bearer wk" and h["x-api-key"] == "wk" and b'"rejected"' in h["_body"] and b'"ZZ 9100"' in h["_body"], h)
+check("key goes as Bearer and X-API-Key", h["authorization"] == "Bearer wk" and h["x-travel-whatsapp-key"] == "wk" and b'"REJECTED"' in h["_body"] and b'"ZZ 9100"' in h["_body"], h)
 n0 = len(seen)
 check("no retry before the gap has passed", s.erp_retry_callbacks() == 0 and len(seen) == n0)
 s.db.x("UPDATE td_erp SET cb_at='2020-01-01T00:00:00+00:00' WHERE erp_ref='W-1'")
@@ -292,10 +292,29 @@ s = fresh()
 s.erp_share({"ref": "X-7", "to": "E005", "ticket": "V-1001", "message": long_note})
 check("a 235-character desk note reaches the template whole", s.sent[-1]["template"]["params"][2] == long_note, s.sent[-1]["template"]["params"][2])
 s.erp_notice({"ref": "X-8", "traveller": "E006", "ticket": "TKT-2041", "visit": VISIT})
-check("the ERP's ticket number leads the visit line, in text and template", "TKT-2041" in s.sent[-1]["text"] and s.sent[-1]["template"]["params"][2].startswith("TKT-2041,"), s.sent[-1]["template"]["params"])
+check("the ERP's ticket number leads the visit line, in text and template", "TKT-2041" in s.sent[-1]["text"] and "TKT-2041" in s.sent[-1]["template"]["params"][2], s.sent[-1]["template"]["params"])
 s.erp_approval({**b2, "ref": "X-9", "ticket": "TKT-2041"})
-check("and in the approval", "TKT-2041" in s.sent[-1]["text"] and s.sent[-1]["template"]["params"][4].startswith("TKT-2041,"), s.sent[-1]["template"]["params"])
+check("and in the approval", "TKT-2041" in s.sent[-1]["text"] and "TKT-2041" in s.sent[-1]["template"]["params"][4], s.sent[-1]["template"]["params"])
 check("no template or text invites a reply", all("reply here" not in n["text"].lower() for n in s.sent))
 
 print(f"\n{P} passed, {F} failed")
 sys.exit(1 if F else 0)
+
+
+# ───────── 8. the ERP's own shapes (2 Dec reply): camelCase, flat summary/location/dates, visitCode + ticketCode, empCode ─────────
+s = fresh()
+P = {"empCode": "E01234", "name": "Ankit Barredia", "mobile": "9876543210"}
+r = s.erp_notice({"ref": "td-notice-v1", "traveller": P, "raisedBy": {"empCode": "E005", "name": "Anil Rao", "mobile": "9000000005"},
+                  "visitCode": "V12", "ticketCode": "T34", "summary": "Client visit", "dates": "2 Dec to 4 Dec", "location": "Jaipur"})
+n = s.sent[-1]
+check("notice in the ERP's shape is sent, both codes visible", r["status"] == "sent" and "Visit V12" in n["text"] and "Ticket T34" in n["text"] and "Jaipur" in n["text"] and "2 Dec to 4 Dec" in n["text"], n)
+r = s.erp_approval({"ref": "td-urgent-v12", "approver": {"empCode": "E003", "name": "Dev Shah", "mobile": "9000000003"}, "traveller": P,
+                    "visitCode": "V12", "ticketCode": "T34", "summary": "Client visit", "dates": "2 Dec", "location": "Jaipur", "urgencyReason": "Client escalation"})
+n = s.sent[-1]
+check("urgent approval in the ERP's shape: name + code, both codes, reason, buttons, never 'Self'",
+      r["status"] == "pending" and "Ankit Barredia (E01234)" in n["text"] and "Visit V12" in n["text"] and "Ticket T34" in n["text"]
+      and "Client escalation" in n["text"] and "Self" not in n["text"] and len(n["buttons"]) == 2, n["text"])
+s.sent.clear()
+r = s.erp_share({"ref": "td-share-1", "to": P, "visitCode": "V12", "ticketCode": "T34", "message": "Ticket attached", "fileUrl": "https://erp.example/f/t.pdf", "fileName": "Ticket.pdf"})
+n = s.sent[-1]
+check("share in the ERP's shape carries both codes and the file", r["status"] == "sent" and "Visit V12" in n["template"]["params"][1] and "Ticket T34" in n["template"]["params"][1] and n["doc_url"].endswith("t.pdf"), n)

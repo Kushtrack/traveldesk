@@ -16,6 +16,7 @@ import re
 import threading
 import time
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 from . import db as D
@@ -60,6 +61,29 @@ def _first(d: dict, keys) -> str:
         if d.get(k) not in (None, ""):
             return _clean(d[k], 120)
     return ""
+
+
+def _snake(v):
+    """The ERP writes camelCase (empCode, raisedBy, visitCode, urgencyReason, fileUrl): read it as snake_case; an own snake_case key wins."""
+    if isinstance(v, dict):
+        out = {}
+        for k, x in v.items():
+            out[k] = _snake(x)
+        for k, x in v.items():
+            n = re.sub(r"(?<=[a-z0-9])([A-Z])", lambda m: "_" + m.group(1).lower(), str(k)).lower()
+            out.setdefault(n, _snake(x))
+        return out
+    return v
+
+
+def _ist(ts) -> str:
+    try:
+        d = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d.astimezone(timezone(timedelta(hours=5, minutes=30))).isoformat(timespec="seconds")
+    except Exception:
+        return str(ts or "")
 
 
 def _squash(s) -> str:
@@ -136,6 +160,7 @@ class Erp(Base):
 
     # ── the three kinds ──
     def erp_notice(self, b: dict) -> dict:
+        b = _snake(b)
         ref = self._erp_ref(b)
         trav = self.erp_person(self._erp_who(b, "traveller"), "traveller")
         raiser = self._erp_raiser(b, {"id": "", "name": "the Travel Desk", "empid": ""})
@@ -153,16 +178,15 @@ class Erp(Base):
         return self._erp_send("notice", ref, n, trav, b)
 
     def erp_approval(self, b: dict) -> dict:
+        b = _snake(b)
         ref = self._erp_ref(b)
         trav = self.erp_person(self._erp_who(b, "traveller"), "traveller")
-        raiser = self._erp_raiser(b, trav)
+        raiser = self._erp_raiser(b, {"id": "", "name": "Not stated", "empid": ""})     # the urgent payload has no raisedBy: never say "Self"
         reason = _clean(b.get("urgency_reason"))
         if not reason:
             raise Err("urgency_reason is required for a flight within 2 days")
         fdate = R.iso(b.get("flight_date"))
-        if not fdate:
-            raise Err("flight_date is required (YYYY-MM-DD)")
-        if not R.is_urgent({"mode": "flight", "date": fdate}):
+        if fdate and not R.is_urgent({"mode": "flight", "date": fdate}):       # the ERP decides what is urgent; a date it sends is only checked
             raise Err(f"flight_date {fdate} is not within {R.URGENT_DAYS} days, so it is not an urgent flight")
         covering = None
         if self._erp_who(b, "approver"):
@@ -172,24 +196,26 @@ class Erp(Base):
             if not appr:
                 raise Err("No approver could be found for this traveller: pass `approver`")
         vline, dates, _ = self._erp_visit(b)
-        flight = _clean(b.get("flight") or f"Flight on {R.fmt(fdate)}", 200)
+        flight = _clean(b.get("flight") or b.get("travel") or ", ".join(x for x in (_clean(b.get("location"), 60), dates) if x) or "Urgent flight", 200)
         row = self._erp_row("approval", ref, appr, b)
         if row["status"] != "queued":
             return self._erp_view(row, duplicate=True)
-        n = N.approval(appr, trav, raiser, vline, dates, flight, "Urgent flight (within 2 days)", f"Urgency reason: {reason}", row["id"], covering)
+        tv = {**trav, "name": f"{trav['name']} ({trav['empid']})" if trav.get("empid") else trav["name"]}      # traveller name and employee code
+        n = N.approval(appr, tv, raiser, vline, dates, flight, "Urgent flight (within 2 days)", f"Urgency reason: {reason}", row["id"], covering)
         yes, no = f"ea:{row['id']}:y", f"ea:{row['id']}:n"
         n["template"]["buttons"] = [yes, no]
         n["buttons"] = [{"id": yes, "title": "Approve"}, {"id": no, "title": "Reject"}]
         return self._erp_deliver(row, n, ok_status="pending")
 
     def erp_share(self, b: dict) -> dict:
+        b = _snake(b)
         ref = self._erp_ref(b)
         to = self.erp_person(self._erp_who(b, "to") or self._erp_who(b, "traveller"), "to")
         msg = _clean(b.get("message"), MSG_LEN)
         url = _clean(b.get("file_url"), 600)
         if not msg and not url:
             raise Err("message or file_url is required")
-        trip = _clean(b.get("ticket") or b.get("ticket_ref") or "your travel request", 120)
+        trip = _clean(self._erp_codes(b) or b.get("ticket_ref") or "your travel request", 120)
         first = to["name"].split()[0] if to["name"] else "there"
         if url:
             host = (urlparse(url).hostname or "").lower()
@@ -242,9 +268,12 @@ class Erp(Base):
             return False
         key, only = os.getenv("TD_ERP_CALLBACK_KEY", ""), os.getenv("TD_ERP_CALLBACK_HEADER", "").strip()
         headers = {"Content-Type": "application/json", "User-Agent": "Axestrack-TravelDesk-WhatsApp/1"}
-        headers.update({only: key} if only else {"Authorization": "Bearer " + key, "X-API-Key": key})
+        headers.update({only: key} if only else {"Authorization": "Bearer " + key, "X-Travel-WhatsApp-Key": key})
         st = self.erp_status(row)
-        body = json.dumps({**st, "decision": st["status"], "approver_code": st["decided_by"]}).encode()
+        # the ERP's own shape (2 Dec): ref as they sent it, APPROVED / REJECTED, the approver's code, the time in IST; it answers IGNORED when already processed (still a 2xx)
+        ok_word = "APPROVED" if st["status"] == "approved" else "REJECTED"
+        body = json.dumps({"ref": st["ref"], "decision": ok_word, "approverEmpCode": st["decided_by"], "decidedAt": _ist(st["decided_at"]),
+                           "remark": f"{ok_word.capitalize()} via WhatsApp"}).encode()
         ok, err = False, ""
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data=body, method="POST", headers=headers), timeout=10) as r:
@@ -294,17 +323,25 @@ class Erp(Base):
         return ref
 
     @staticmethod
+    def _erp_codes(b: dict) -> str:
+        """The ERP's visit code and ticket code: both go in every message so the person can search for the record in Travel Desk."""
+        v = b.get("visit") if isinstance(b.get("visit"), dict) else {}
+        vc = _clean(b.get("visit_code") or v.get("visit_code") or v.get("code") or b.get("visit_no") or b.get("visit_id") or v.get("id"), 40)
+        tc = _clean(b.get("ticket_code") or v.get("ticket_code") or b.get("ticket") or b.get("ticket_no") or b.get("ticket_id") or v.get("ticket"), 40)
+        return ", ".join(x for x in ((f"Visit {vc}" if vc else ""), (f"Ticket {tc}" if tc else "")) if x)
+
+    @staticmethod
     def _erp_visit(b: dict) -> tuple[str, str, str]:
-        v = b.get("visit") or {}
-        bits = [x for x in (_clean(v.get("type"), 60), _clean(v.get("client"), 60), _clean(v.get("location"), 60)) if x]
+        v = b.get("visit") if isinstance(b.get("visit"), dict) else {}
+        bits = [x for x in (_clean(v.get("type"), 60), _clean(v.get("client"), 60), _clean(v.get("location") or b.get("location"), 60),
+                            _clean(v.get("summary") or b.get("summary"), 120)) if x]
         if not bits:
-            raise Err("visit needs at least a type, client or location")
-        # the ERP's own number for the visit or ticket, so the person can find it in My Work (a message without it cannot be matched to a record)
-        code = _clean(b.get("ticket") or b.get("ticket_no") or b.get("ticket_id") or v.get("ticket") or b.get("visit_no") or b.get("visit_id") or v.get("code") or v.get("id"), 40)
-        if code:
-            bits.insert(0, code)
+            raise Err("visit needs at least a summary, location, type or client")
+        codes = Erp._erp_codes(b)
+        if codes:
+            bits.insert(0, codes)
         a, z = R.iso(v.get("from")), R.iso(v.get("to"))
-        dates = R.fmt_range(a, z or a) if a else "dates not given"
+        dates = R.fmt_range(a, z or a) if a else (_clean(b.get("dates") or v.get("dates"), 60) or "dates not given")
         return ", ".join(bits), dates, _clean(b.get("travel") or v.get("travel") or "As in the Travel Desk module", 220)
 
     def _erp_row(self, kind: str, ref: str, to: dict, b: dict) -> dict:
