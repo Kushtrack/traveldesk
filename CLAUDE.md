@@ -13,7 +13,7 @@ Repo GitHub `Kushtrack/traveldesk` (push to `main`; nothing auto-deploys). Owner
 - Meta: per-number webhook override `deploy/meta_switch.py --show | --to-aterp | --to-old` (way back values in `run/old.env`).
 
 ## Rules
-- TEST MODE: `TD_ALLOW` in `.env` = only Kushal's number is ever messaged. Never lift it without Kushal's go.
+- LIVE since 7 Dec 2026 (Kushal: "Release"): `TD_ALLOW` removed (old value in aterp `run/td_allow.bak`), `TD_MODE=notify` set so the number only sends what the ERP asks for. Way back: put `TD_ALLOW=<numbers>` back in `.env` and restart both processes.
 - Chat style fixed by Kushal: minimal text, one question per message, one trip at a time, travellers see one code (V-).
 - PRD's WhatsApp extract: notification channel only (`TD_MODE=notify`); the full chat stays in test mode until Kushal switches.
 - No effect on any production: every switch has a way back; bounded processes (nice 5, ulimit, watchdog, one DB connection).
