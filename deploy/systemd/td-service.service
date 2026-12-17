@@ -1,9 +1,10 @@
 # Travel Desk service (127.0.0.1:17900) as a systemd USER unit of kushal on aterp (17 Dec 2026; linger on). Switch once: bash ~/traveldesk/deploy/systemd/cutover.sh
 [Unit]
-Description=Travel Desk service (127.0.0.1:17900)
-After=network-online.target
+# bounded crash restarts (17 Dec 2026): at most 5 in 30 min, then it stays down and the watchdog tries once per 30 min (logged)
 StartLimitIntervalSec=1800
 StartLimitBurst=5
+Description=Travel Desk service (127.0.0.1:17900)
+After=network-online.target
 
 [Service]
 Type=simple
@@ -13,6 +14,8 @@ StandardOutput=append:%h/traveldesk/logs/app.log
 StandardError=append:%h/traveldesk/logs/app.log
 Restart=on-failure
 RestartSec=5
+RestartSteps=4
+RestartMaxDelaySec=60
 TimeoutStopSec=15
 KillMode=mixed
 Nice=5
