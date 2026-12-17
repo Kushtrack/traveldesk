@@ -1,0 +1,26 @@
+# Travel Desk WhatsApp process (127.0.0.1:17901) as a systemd USER unit of kushal on aterp (17 Dec 2026; linger on). Switch once: bash ~/traveldesk/deploy/systemd/cutover.sh
+[Unit]
+Description=Travel Desk WhatsApp process (127.0.0.1:17901)
+After=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/traveldesk/deploy/run.sh wa
+ExecStopPost=/bin/rm -f %h/traveldesk/run/wa.pid
+StandardOutput=append:%h/traveldesk/logs/wa_app.log
+StandardError=append:%h/traveldesk/logs/wa_app.log
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=mixed
+Nice=5
+LimitAS=1536000000
+MemoryHigh=384M
+MemoryMax=512M
+CPUQuota=100%
+TasksMax=64
+
+[Install]
+WantedBy=default.target

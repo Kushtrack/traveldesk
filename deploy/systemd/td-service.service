@@ -1,0 +1,26 @@
+# Travel Desk service (127.0.0.1:17900) as a systemd USER unit of kushal on aterp (17 Dec 2026; linger on). Switch once: bash ~/traveldesk/deploy/systemd/cutover.sh
+[Unit]
+Description=Travel Desk service (127.0.0.1:17900)
+After=network-online.target
+StartLimitIntervalSec=1800
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=%h/traveldesk/deploy/run.sh service
+ExecStopPost=/bin/rm -f %h/traveldesk/run/app.pid
+StandardOutput=append:%h/traveldesk/logs/app.log
+StandardError=append:%h/traveldesk/logs/app.log
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+KillMode=mixed
+Nice=5
+LimitAS=3072000000
+MemoryHigh=768M
+MemoryMax=1G
+CPUQuota=100%
+TasksMax=64
+
+[Install]
+WantedBy=default.target

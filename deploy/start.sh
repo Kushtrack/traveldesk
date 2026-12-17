@@ -5,6 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 mkdir -p logs run
+# Since 17 Dec 2026 a systemd user unit runs it (deploy/systemd/td-service.service): once enabled, start/stop are systemd's.
+if systemctl --user -q is-enabled td-service.service 2>/dev/null; then
+  systemctl --user start td-service.service; echo "started by systemd (td-service.service)"; exit 0
+fi
 PORT="${TD_PORT:-17900}"
 [ -f .env ] || { echo "refusing: .env missing (run deploy/make_env.sh)" >&2; exit 2; }
 grep -q '^TD_TOKEN=.\+' .env || { echo "refusing: TD_TOKEN missing in .env" >&2; exit 2; }

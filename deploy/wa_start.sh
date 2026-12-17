@@ -5,6 +5,10 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
 mkdir -p logs run media
+# Since 17 Dec 2026 a systemd user unit runs it (deploy/systemd/td-wa.service): once enabled, start/stop are systemd's.
+if systemctl --user -q is-enabled td-service.service 2>/dev/null; then
+  systemctl --user enable --now td-wa.service; touch "$ROOT/run/wa.enabled"; echo "started by systemd (td-wa.service)"; exit 0
+fi
 PORT="${TD_WA_PORT:-17901}"
 [ -f .env ] || { echo "refusing: .env missing" >&2; exit 2; }
 for k in TD_TOKEN TD_WA_TOKEN TD_WA_PHONE_NUMBER_ID TD_WA_APP_SECRET TD_WA_VERIFY_TOKEN; do
