@@ -44,3 +44,8 @@ if [ "$CODE" != "200" ]; then
   echo "$(date -Is) travel desk not answering ($CODE), restarting"
   "$ROOT/deploy/stop.sh"; "$ROOT/deploy/start.sh"
 fi
+# A decision a person made on WhatsApp that the ERP has not accepted for 15+ minutes: say so in the log, once an hour (nothing restarts for this).
+if [ "$(date +%M)" = "07" ]; then
+  CB="$(curl -s -m 10 "http://127.0.0.1:${TD_PORT:-17900}/health/callbacks")"
+  case "$CB" in *'"ok"'*) ;; *) echo "$(date -Is) DECISIONS NOT DELIVERED TO THE ERP: $CB";; esac
+fi

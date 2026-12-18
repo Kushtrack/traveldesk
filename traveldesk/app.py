@@ -170,6 +170,17 @@ def create_app(service_factory=svc) -> FastAPI:
     def erp_share(r: dict):
         return _run(service_factory().erp_share, r)
 
+    @erp.get("/decisions")
+    def erp_decisions(days: int = 7):
+        """Every urgent-approval decision of the last `days` days (max 30) with whether we told the ERP: the ERP can reconcile against its own records."""
+        days = max(1, min(int(days), 30))
+        rows = service_factory().db.q("SELECT erp_ref, status, decided_at, cb_status, cb_tries FROM td_erp WHERE kind='approval' AND status IN ('approved','rejected') "
+                                      "AND decided_at > :c ORDER BY id", c=D.ago(days=days))
+        svc_ = service_factory()
+        return {"ok": True, "decisions": [{"ref": r["erp_ref"], "decision": r["status"].upper(), "decided_at": r["decided_at"],
+                                          "decided_by": svc_.erp_status(svc_.db.one("SELECT * FROM td_erp WHERE erp_ref=:r AND kind='approval'", r=r["erp_ref"]))["decided_by"],
+                                          "told_erp": r["cb_status"] == "ok"} for r in rows]}
+
     @erp.get("/{kind}/{ref}")
     def erp_get(kind: str, ref: str):
         k = {"notices": "notice", "approvals": "approval", "shares": "share"}.get(kind)
@@ -191,6 +202,17 @@ def create_app(service_factory=svc) -> FastAPI:
             return {"status": "ok", "db": "ok"}
         except Exception as e:
             return JSONResponse({"status": "degraded", "db": f"{type(e).__name__}"}, status_code=503)
+
+    @app.get("/health/callbacks", include_in_schema=False)
+    def health_callbacks():
+        """Loopback only. 200 when every decision people made on WhatsApp has reached the ERP (or is younger than 15 minutes); 503 + the list when not."""
+        try:
+            stuck = service_factory().erp_undelivered(15)
+        except Exception as e:
+            return JSONResponse({"status": "unknown", "error": type(e).__name__}, status_code=503)
+        if stuck:
+            return JSONResponse({"status": "undelivered", "count": len(stuck), "refs": [r["erp_ref"] for r in stuck][:20]}, status_code=503)
+        return {"status": "ok", "undelivered": 0}
 
     if service_factory is svc:
         @app.on_event("startup")

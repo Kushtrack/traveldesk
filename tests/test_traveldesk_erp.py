@@ -297,24 +297,61 @@ s.erp_approval({**b2, "ref": "X-9", "ticket": "TKT-2041"})
 check("and in the approval", "TKT-2041" in s.sent[-1]["text"] and "TKT-2041" in s.sent[-1]["template"]["params"][4], s.sent[-1]["template"]["params"])
 check("no template or text invites a reply", all("reply here" not in n["text"].lower() for n in s.sent))
 
-print(f"\n{P} passed, {F} failed")
-sys.exit(1 if F else 0)
 
 
 # ───────── 8. the ERP's own shapes (2 Dec reply): camelCase, flat summary/location/dates, visitCode + ticketCode, empCode ─────────
 s = fresh()
-P = {"empCode": "E01234", "name": "Ankit Barredia", "mobile": "9876543210"}
-r = s.erp_notice({"ref": "td-notice-v1", "traveller": P, "raisedBy": {"empCode": "E005", "name": "Anil Rao", "mobile": "9000000005"},
+PERSON = {"empCode": "E01234", "name": "Ankit Barredia", "mobile": "9876543210"}
+r = s.erp_notice({"ref": "td-notice-v1", "traveller": PERSON, "raisedBy": {"empCode": "E005", "name": "Anil Rao", "mobile": "9000000005"},
                   "visitCode": "V12", "ticketCode": "T34", "summary": "Client visit", "dates": "2 Dec to 4 Dec", "location": "Jaipur"})
 n = s.sent[-1]
 check("notice in the ERP's shape is sent, both codes visible", r["status"] == "sent" and "Visit V12" in n["text"] and "Ticket T34" in n["text"] and "Jaipur" in n["text"] and "2 Dec to 4 Dec" in n["text"], n)
-r = s.erp_approval({"ref": "td-urgent-v12", "approver": {"empCode": "E003", "name": "Dev Shah", "mobile": "9000000003"}, "traveller": P,
+r = s.erp_approval({"ref": "td-urgent-v12", "approver": {"empCode": "E003", "name": "Dev Shah", "mobile": "9000000003"}, "traveller": PERSON,
                     "visitCode": "V12", "ticketCode": "T34", "summary": "Client visit", "dates": "2 Dec", "location": "Jaipur", "urgencyReason": "Client escalation"})
 n = s.sent[-1]
 check("urgent approval in the ERP's shape: name + code, both codes, reason, buttons, never 'Self'",
       r["status"] == "pending" and "Ankit Barredia (E01234)" in n["text"] and "Visit V12" in n["text"] and "Ticket T34" in n["text"]
       and "Client escalation" in n["text"] and "Self" not in n["text"] and len(n["buttons"]) == 2, n["text"])
 s.sent.clear()
-r = s.erp_share({"ref": "td-share-1", "to": P, "visitCode": "V12", "ticketCode": "T34", "message": "Ticket attached", "fileUrl": "https://erp.example/f/t.pdf", "fileName": "Ticket.pdf"})
+r = s.erp_share({"ref": "td-share-1", "to": PERSON, "visitCode": "V12", "ticketCode": "T34", "message": "Ticket attached", "fileUrl": "https://erp.example/f/t.pdf", "fileName": "Ticket.pdf"})
 n = s.sent[-1]
 check("share in the ERP's shape carries both codes and the file", r["status"] == "sent" and "Visit V12" in n["template"]["params"][1] and "Ticket T34" in n["template"]["params"][1] and n["doc_url"].endswith("t.pdf"), n)
+
+# ───────── 9. nothing is lost silently (18 Dec): body kept, 4xx refused for good, honest reply, undelivered list ─────────
+import urllib.error, io
+code_now = {"c": 502, "body": b'{"message":"upstream down"}'}
+
+
+def open3(req, timeout=0):
+    raise urllib.error.HTTPError(req.full_url, code_now["c"], "x", {}, io.BytesIO(code_now["body"]))
+
+
+urllib.request.urlopen = open3
+os.environ["TD_ERP_CALLBACK_URL"] = "https://axora.example/api/v1/travel-desk/whatsapp/decisions"
+os.environ["TD_ERP_CALLBACK_KEY"] = "wk"
+s = fresh()
+s.erp_approval({**b2, "ref": "Z-1"})
+rid = s.db.one("SELECT id FROM td_erp WHERE erp_ref='Z-1'")["id"]
+res = s.button("919822233344", f"ea:{rid}:y")
+check("when the ERP cannot be told, the reply does not say it was", "has been told" not in res["reply"] and res["reply"].startswith("Approved. Recorded"), res)
+ev = s.db.one("SELECT data FROM td_events WHERE kind='erp_callback_failed' ORDER BY id DESC LIMIT 1")
+check("the ERP's own words are kept in the log", "upstream down" in ev["data"] and "502" in ev["data"], ev)
+for _ in range(10):
+    s.db.x("UPDATE td_erp SET cb_at='2020-01-01T00:00:00+00:00' WHERE erp_ref='Z-1'")
+    s.erp_retry_callbacks()
+row = s.db.one("SELECT * FROM td_erp WHERE erp_ref='Z-1'")
+check("a 502 is never given up on (still retrying after 11 tries)", row["cb_status"] == "failed" and row["cb_tries"] >= 11, row)
+check("and it shows as undelivered once it is old enough", [r["erp_ref"] for r in s.erp_undelivered(-1)] == ["Z-1"])
+code_now.update(c=409, body=b'{"message":"visit not pending"}')
+s.db.x("UPDATE td_erp SET cb_status=NULL, cb_tries=0 WHERE erp_ref='Z-1'")
+for _ in range(5):
+    s.db.x("UPDATE td_erp SET cb_at='2020-01-01T00:00:00+00:00' WHERE erp_ref='Z-1'")
+    s.erp_retry_callbacks()
+row = s.db.one("SELECT * FROM td_erp WHERE erp_ref='Z-1'")
+check("a 409 is refused for good after 3 tries and not asked again", row["cb_status"] == "refused" and row["cb_tries"] == 3, row)
+check("a refused decision still shows as undelivered (someone must look)", len(s.erp_undelivered(-1)) == 1)
+os.environ.pop("TD_ERP_CALLBACK_URL")
+urllib.request.urlopen = orig
+
+print(f"\n{P} passed, {F} failed")
+sys.exit(1 if F else 0)

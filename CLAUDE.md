@@ -22,9 +22,9 @@ Repo GitHub `Kushtrack/traveldesk` (push to `main`; nothing auto-deploys). Owner
   `deploy/stop.sh; deploy/start.sh` (service) and/or `deploy/wa_stop.sh; deploy/wa_start.sh` (WhatsApp). Never extract from `~`.
 
 ## The ERP's door: how it works now (2 Dec 2026)
-- Spec for the ERP team: `p\Lua\md\notes\travel-desk-erp-api.md` (top block = current). ERP team's answers in the Kriti chat (30 Nov): the tap IS the approval, we POST it to their webhook, they send the resolved approver and code/name/mobile, files are signed https links.
+- Spec for the ERP team: `travel-desk-erp-api.md` (in the notes outside this repo) (top block = current). ERP team's answers in the Kriti chat (30 Nov): the tap IS the approval, we POST it to their webhook, they send the resolved approver and code/name/mobile, files are signed https links.
 - Templates for the door are `td_notice_fyi`, `td_desk_share`, `td_desk_file` (`deploy/templates.py --show|--submit`): the old three say "reply here", which the PRD forbids. Kushal approves the wording before anything goes to Meta; until Meta approves, sends outside the 24 h window fail safe.
-- Write-back not yet on: set `TD_ERP_CALLBACK_URL` + `TD_ERP_CALLBACK_KEY` (+ `TD_ERP_CALLBACK_HEADER`) only after the ERP team's sample confirms header and body (values in `altrnative-secrets\traveldesk-erp-callback.txt`).
+- Write-back not yet on: set `TD_ERP_CALLBACK_URL` + `TD_ERP_CALLBACK_KEY` (+ `TD_ERP_CALLBACK_HEADER`) only after the ERP team's sample confirms header and body (values in `traveldesk-erp-callback.txt` in the secrets folder).
 - Shared Postgres has hit its connection limit: the service keeps ONE connection (`TD_DB_IDLE_S=0`) and warms it at start; `GET /health/db` on loopback tells if it is reachable. Never go back to releasing it when idle.
 - Scripts extracted from a Windows archive lose the exec bit: run `bash deploy/stop.sh` etc.
 

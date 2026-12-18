@@ -15,6 +15,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
@@ -251,8 +252,11 @@ class Erp(Base):
         # `note` holds the approver's employee code as the ERP knows it: the ERP gets that back, not our internal id
         self.db.x("UPDATE td_erp SET status=:s, decided_by=:d, decided_at=:t, updated_at=:t WHERE id=:i AND status='pending'", s=status, d=who, t=D.now(), i=row["id"])
         self.event(who, f"erp_{status}", row["erp_ref"], erp_id=row["id"])
-        self.erp_callback(self.db.one("SELECT * FROM td_erp WHERE id=:i", i=row["id"]))
-        return {"reply": f"{status.capitalize()}. The Travel Desk module has been told."}
+        told = self.erp_callback(self.db.one("SELECT * FROM td_erp WHERE id=:i", i=row["id"]))
+        if told:
+            return {"reply": f"{status.capitalize()}. The Travel Desk module has been told."}
+        # never say "told" when it was not: the decision is kept and re-sent until the ERP takes it
+        return {"reply": f"{status.capitalize()}. Recorded. The Travel Desk module will be updated shortly."}
 
     def erp_tap_phone(self, phone: str, payload: str) -> dict:
         try:
@@ -274,31 +278,50 @@ class Erp(Base):
         ok_word = "APPROVED" if st["status"] == "approved" else "REJECTED"
         body = json.dumps({"ref": st["ref"], "decision": ok_word, "approverEmpCode": st["decided_by"], "decidedAt": _ist(st["decided_at"]),
                            "remark": f"{ok_word.capitalize()} via WhatsApp"}).encode()
-        ok, err = False, ""
+        ok, err, code = False, "", 0
         try:
             with urllib.request.urlopen(urllib.request.Request(url, data=body, method="POST", headers=headers), timeout=10) as r:
+                code = r.status
                 ok = 200 <= r.status < 300
                 err = "" if ok else f"HTTP {r.status}"
+        except urllib.error.HTTPError as e:                        # keep what the ERP said: "HTTP 409" alone cannot be acted on
+            code = e.code
+            try:
+                said = e.read(400).decode("utf-8", "replace")
+            except Exception:
+                said = ""
+            err = f"HTTP {e.code}: {_clean(said, 300)}"
         except Exception as e:
             err = f"{type(e).__name__}: {e}"[:200]
-        self.db.x("UPDATE td_erp SET cb_status=:s, cb_at=:t, cb_tries=COALESCE(cb_tries,0)+1 WHERE id=:i", s="ok" if ok else "failed", t=D.now(), i=row["id"])
-        self.event(None, "erp_callback_ok" if ok else "erp_callback_failed", row["erp_ref"], **({} if ok else {"error": err}))
+        # 5xx, timeouts and a refused key (401/403) can heal: keep trying. 400/404/409/422 will not change by asking again: stop and say so.
+        tries = int(row.get("cb_tries") or 0) + 1
+        refused = (not ok) and code in (400, 404, 409, 410, 422) and tries >= 3
+        status = "ok" if ok else ("refused" if refused else "failed")
+        self.db.x("UPDATE td_erp SET cb_status=:s, cb_at=:t, cb_tries=COALESCE(cb_tries,0)+1 WHERE id=:i", s=status, t=D.now(), i=row["id"])
+        kind = "erp_callback_ok" if ok else ("erp_callback_refused" if refused else "erp_callback_failed")
+        self.event(None, kind, row["erp_ref"], **({} if ok else {"error": err, "tries": tries}))
         return ok
 
     def erp_retry_callbacks(self) -> int:
-        """Decisions the ERP has not acknowledged (it was down, a wrong key): gaps of 1, 2, 4 ... 60 minutes, for about a day."""
+        """Decisions the ERP has not acknowledged (it was down, a wrong key): gaps of 1, 2, 4 ... 60 minutes (then hourly), for 7 days.
+        A decision the ERP refused for good (400/404/409/422 three times) is not retried, and one marked `parked` by hand waits for a person: both show in /health/callbacks and the log."""
         if not os.getenv("TD_ERP_CALLBACK_URL", ""):
             return 0
         done = 0
-        for row in self.db.q("SELECT * FROM td_erp WHERE kind='approval' AND status IN ('approved','rejected') AND COALESCE(cb_status,'')<>'ok' "
-                             "AND COALESCE(cb_tries,0) < 30 AND decided_at > :c ORDER BY id LIMIT 20", c=D.ago(hours=26)):
+        for row in self.db.q("SELECT * FROM td_erp WHERE kind='approval' AND status IN ('approved','rejected') AND COALESCE(cb_status,'') NOT IN ('ok','refused','parked') "
+                             "AND decided_at > :c ORDER BY id LIMIT 20", c=D.ago(days=7)):
             tries = int(row.get("cb_tries") or 0)
             if tries:
                 age = self._age_hours(row.get("cb_at"))
-                if age is not None and age * 60 < min(60, 2 ** (tries - 1)):
+                if age is not None and age * 60 < min(60, 2 ** min(tries - 1, 10)):
                     continue
             done += 1 if self.erp_callback(row) else 0
         return done
+
+    def erp_undelivered(self, older_min: int = 15) -> list[dict]:
+        """Decisions people made on WhatsApp that the ERP has not accepted (still retrying, or refused for good). Empty = nothing is lost."""
+        return self.db.q("SELECT erp_ref, status, decided_at, cb_status, cb_tries, cb_at FROM td_erp WHERE kind='approval' AND status IN ('approved','rejected') "
+                         "AND COALESCE(cb_status,'')<>'ok' AND decided_at < :c AND decided_at > :w ORDER BY id", c=D.ago(hours=older_min / 60), w=D.ago(days=14))
 
     # ── reading back ──
     def erp_status(self, row: dict) -> dict:
